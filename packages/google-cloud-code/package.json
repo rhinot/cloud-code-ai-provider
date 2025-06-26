@@ -1,6 +1,6 @@
 {
   "name": "cloud-code-ai-provider",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Google Cloud Code provider for the AI SDK",
   "license": "MIT",
   "author": "Saatvik Arya",
