@@ -51,7 +51,7 @@ async function main() {
     try {
       const toolResult = await generateText({
         model: provider('gemini-2.5-pro'),
-        prompt: 'What is the weather like in San Francisco and Tokyo?',
+        prompt: 'What is the weather like in San Francisco and Tokyo. Use the getWeather tool for each requested city and then return a concise 2-sentence summary comparing them.',
         tools: {
           getWeather: {
             description: 'Get weather information for a city',
@@ -77,10 +77,19 @@ async function main() {
             },
           },
         },
+        toolChoice: 'required',
+        providerOptions: {
+          'google-cloud-code': {
+            thinkingConfig: { includeThoughts: false },
+          },
+        },
       });
-      console.log('Tool Result:', toolResult.text);
+      if (toolResult.text && toolResult.text.trim().length > 0) {
+        console.log('Tool Result:', toolResult.text);
+      }
       console.log();
     } catch (error) {
+      console.error(error);
       console.log('Tool calling not supported or error:', error instanceof Error ? error.message : error);
       console.log();
     }
@@ -88,14 +97,15 @@ async function main() {
     // Example 5: Structured output
     console.log('5️⃣ Structured Output:');
     const { object } = await generateObject({
-      model: provider('gemini-2.5-flash'),
-      prompt: 'Generate a simple todo item about learning AI.',
+      model: provider('gemini-2.5-pro'),
+      prompt: 'Generate a JSON object that strictly matches the schema. Use an ISO 8601 date string for dueDate. Do not include extra fields.',
       schema: z.object({
         title: z.string(),
         description: z.string(),
-        priority: z.enum(['low', 'medium', 'high']),
-        dueDate: z.string(),
-      }),
+        priority: z.preprocess(v => typeof v === 'string' ? v.toLowerCase() : v, z.enum(['low','medium','high'])),
+        dueDate: z.string().refine(v => !Number.isNaN(Date.parse(v)), 'Invalid ISO 8601 date'),
+      }).strip(),
+      
     });
     console.log('Generated Todo:', JSON.stringify(object, null, 2));
     console.log();
@@ -110,6 +120,7 @@ async function main() {
     console.log('✨ All examples completed successfully!');
 
   } catch (error) {
+    console.error(error);
     console.error('❌ Error:', error instanceof Error ? error.message : error);
     
     if (error instanceof Error) {
