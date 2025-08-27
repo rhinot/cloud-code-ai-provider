@@ -1,21 +1,13 @@
 import {
-  LanguageModelV1CallWarning,
+  LanguageModelV2CallWarning,
+  LanguageModelV2FunctionTool,
+  LanguageModelV2ProviderDefinedTool,
+  LanguageModelV2ToolChoice,
 } from '@ai-sdk/provider';
 
 type ToolsInput = {
-  type: 'regular';
-  tools?: Array<{
-    type: string;
-    name: string;
-    description?: string;
-    parameters: any;
-  }>;
-  toolChoice?: {
-    type: 'auto' | 'none' | 'required';
-  } | {
-    type: 'tool';
-    toolName: string;
-  };
+  tools?: Array<LanguageModelV2FunctionTool | LanguageModelV2ProviderDefinedTool>;
+  toolChoice?: LanguageModelV2ToolChoice;
 };
 
 export function prepareTools(mode: ToolsInput): {
@@ -32,28 +24,43 @@ export function prepareTools(mode: ToolsInput): {
       allowedFunctionNames?: string[];
     };
   };
-  toolWarnings: LanguageModelV1CallWarning[];
+  toolWarnings: LanguageModelV2CallWarning[];
 } {
-  const toolWarnings: LanguageModelV1CallWarning[] = [];
+  const toolWarnings: LanguageModelV2CallWarning[] = [];
 
   if (!mode.tools || mode.tools.length === 0) {
     return { toolWarnings };
   }
 
-  const functionDeclarations = mode.tools.map(tool => {
-    // Remove $schema field if it exists (Cloud Code API doesn't accept it)
-    let params = tool.parameters;
-    if (params && typeof params === 'object' && '$schema' in params) {
-      const { $schema, ...cleanParams } = params;
-      params = cleanParams;
-    }
-    
-    return {
-      name: tool.name,
-      description: tool.description,
-      parameters: params,
-    };
-  });
+  const functionDeclarations = mode.tools
+    .map(tool => {
+      if (tool.type === 'provider-defined') {
+        // Provider-defined tools are not supported by Cloud Code functionDeclarations.
+        toolWarnings.push({
+          type: 'unsupported-tool',
+          tool,
+          details: 'Provider-defined tools are not supported by this provider.',
+        });
+        return undefined;
+      }
+
+      // tool.type === 'function'
+      // Remove $schema field if it exists (Cloud Code API doesn't accept it)
+      let params: any = tool.inputSchema as any;
+      if (params && typeof params === 'object' && '$schema' in params) {
+        const { $schema, ...cleanParams } = params as Record<string, unknown> & {
+          $schema?: unknown;
+        };
+        params = cleanParams;
+      }
+
+      return {
+        name: tool.name,
+        description: tool.description,
+        parameters: params,
+      };
+    })
+    .filter((decl): decl is NonNullable<typeof decl> => decl != null);
 
   const tools = [{
     functionDeclarations,

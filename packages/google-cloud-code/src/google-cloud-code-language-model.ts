@@ -1,20 +1,21 @@
 import {
-  LanguageModelV1,
-  LanguageModelV1CallWarning,
-  LanguageModelV1FinishReason,
-  LanguageModelV1StreamPart,
+  LanguageModelV2,
+  LanguageModelV2CallOptions,
+  LanguageModelV2CallWarning,
+  LanguageModelV2FinishReason,
+  LanguageModelV2StreamPart,
 } from '@ai-sdk/provider';
 import {
   FetchFunction,
-  ParseResult,
   Resolvable,
   combineHeaders,
   createEventSourceResponseHandler,
   createJsonResponseHandler,
   postJsonToApi,
   resolve,
+  injectJsonInstructionIntoMessages,
 } from '@ai-sdk/provider-utils';
-import { z } from 'zod';
+import { z } from 'zod/v4';
 import { convertToCloudCodeMessages } from './convert-to-cloud-code-messages';
 import { mapCloudCodeFinishReason } from './map-cloud-code-finish-reason';
 import {
@@ -32,10 +33,9 @@ type GoogleCloudCodeConfig = {
   fetch?: FetchFunction;
 };
 
-export class GoogleCloudCodeLanguageModel implements LanguageModelV1 {
-  readonly specificationVersion = 'v1';
-  readonly defaultObjectGenerationMode = 'json';
-  readonly supportsImageUrls = false;
+export class GoogleCloudCodeLanguageModel implements LanguageModelV2 {
+  readonly specificationVersion = 'v2';
+  readonly supportedUrls: Record<string, RegExp[]> = { '*/*': [/^https:\/\//] };
 
   readonly modelId: GoogleCloudCodeModelId;
   readonly settings: GoogleCloudCodeSettings;
@@ -56,46 +56,33 @@ export class GoogleCloudCodeLanguageModel implements LanguageModelV1 {
     return this.config.provider;
   }
 
-  supportsUrl(url: URL): boolean {
-    return url.protocol === 'https:';
-  }
+  private async getArgs(options: LanguageModelV2CallOptions) {
+    const {
+      prompt,
+      maxOutputTokens,
+      temperature,
+      topP,
+      topK,
+      frequencyPenalty,
+      presencePenalty,
+      stopSequences,
+      responseFormat,
+      seed,
+      tools,
+      toolChoice,
+      providerOptions,
+    } = options;
 
-  private async getArgs({
-    mode,
-    prompt,
-    maxTokens,
-    temperature,
-    topP,
-    topK,
-    frequencyPenalty,
-    presencePenalty,
-    stopSequences,
-    responseFormat,
-    seed,
-  }: Parameters<LanguageModelV1['doGenerate']>[0]) {
-    const type = mode.type;
-
-    const warnings: LanguageModelV1CallWarning[] = [];
+    const warnings: LanguageModelV2CallWarning[] = [];
 
     if (frequencyPenalty != null) {
-      warnings.push({
-        type: 'unsupported-setting',
-        setting: 'frequencyPenalty',
-      });
+      warnings.push({ type: 'unsupported-setting', setting: 'frequencyPenalty' });
     }
-
     if (presencePenalty != null) {
-      warnings.push({
-        type: 'unsupported-setting',
-        setting: 'presencePenalty',
-      });
+      warnings.push({ type: 'unsupported-setting', setting: 'presencePenalty' });
     }
-
     if (seed != null) {
-      warnings.push({
-        type: 'unsupported-setting',
-        setting: 'seed',
-      });
+      warnings.push({ type: 'unsupported-setting', setting: 'seed' });
     }
 
     const projectId = await this.config.getProjectId();
@@ -103,96 +90,51 @@ export class GoogleCloudCodeLanguageModel implements LanguageModelV1 {
       throw new Error('Project ID is required for Google Cloud Code API');
     }
 
-    const generationConfig = {
+    const googleProviderOptions = (providerOptions?.['google-cloud-code'] ?? {}) as Record<string, unknown>;
+    const generationConfig: Record<string, unknown> = {
       temperature,
       topP,
       topK: topK ?? this.settings.topK,
-      maxOutputTokens: maxTokens,
+      maxOutputTokens,
       stopSequences,
-      responseMimeType: 
-        responseFormat?.type === 'json' ? 'application/json' : undefined,
+      responseMimeType: responseFormat?.type === 'json' ? 'application/json' : undefined,
+      // Reduce thought tokens by default to avoid hitting MAX_TOKENS before tool calls/completions
+      thinkingConfig: (googleProviderOptions as any).thinkingConfig ?? { includeThoughts: false },
     };
 
+    const { tools: ccTools, toolConfig, toolWarnings } = prepareTools({ tools, toolChoice });
+    warnings.push(...toolWarnings);
+
+    // If JSON schema is provided, inject it into the prompt for models that don't support native schemas
+    const promptWithSchema = responseFormat?.type === 'json'
+      ? injectJsonInstructionIntoMessages({
+          messages: prompt,
+          schema: responseFormat.schema,
+        })
+      : prompt;
+
+    const converted = convertToCloudCodeMessages(promptWithSchema);
     const baseRequest = {
-      contents: convertToCloudCodeMessages(prompt),
+      contents: converted.contents,
+      systemInstruction: converted.systemInstruction,
       generationConfig,
       safetySettings: this.settings.safetySettings,
+      tools: ccTools,
+      toolConfig,
     };
 
-    const baseArgs = {
+    const args = {
       model: this.modelId,
       project: projectId,
       request: baseRequest,
-    };
+    } as const;
 
-    switch (type) {
-      case 'regular': {
-        const { tools, toolConfig, toolWarnings } = prepareTools(mode);
-        
-        return {
-          args: {
-            ...baseArgs,
-            request: {
-              ...baseRequest,
-              tools,
-              toolConfig,
-            },
-          },
-          warnings: [...warnings, ...toolWarnings],
-        };
-      }
-
-      case 'object-json': {
-        return {
-          args: {
-            ...baseArgs,
-            request: {
-              ...baseRequest,
-              generationConfig: {
-                ...generationConfig,
-                responseMimeType: 'application/json',
-              },
-            },
-          },
-          warnings,
-        };
-      }
-
-      case 'object-tool': {
-        return {
-          args: {
-            ...baseArgs,
-            request: {
-              ...baseRequest,
-              tools: [{
-                functionDeclarations: [{
-                  name: mode.tool.name,
-                  description: mode.tool.description,
-                  parameters: mode.tool.parameters,
-                }],
-              }],
-              toolConfig: {
-                functionCallingConfig: {
-                  mode: 'ANY',
-                  allowedFunctionNames: [mode.tool.name],
-                },
-              },
-            },
-          },
-          warnings,
-        };
-      }
-
-      default: {
-        const _exhaustiveCheck: never = type;
-        throw new Error(`Unsupported type: ${_exhaustiveCheck}`);
-      }
-    }
+    return { args, warnings };
   }
 
   async doGenerate(
-    options: Parameters<LanguageModelV1['doGenerate']>[0],
-  ): Promise<Awaited<ReturnType<LanguageModelV1['doGenerate']>>> {
+    options: LanguageModelV2CallOptions,
+  ): Promise<Awaited<ReturnType<LanguageModelV2['doGenerate']>>> {
     const { args, warnings } = await this.getArgs(options);
 
     let headers;
@@ -220,7 +162,7 @@ export class GoogleCloudCodeLanguageModel implements LanguageModelV1 {
       fetch: this.config.fetch,
     });
 
-    const { request: rawPrompt, ...rawSettings } = args;
+    // no-op
 
     // Extract the actual response from the Cloud Code wrapper
     const actualResponse = response.response;
@@ -231,41 +173,63 @@ export class GoogleCloudCodeLanguageModel implements LanguageModelV1 {
     }
 
     const content = candidate.content;
-    const textParts = content.parts
-      .filter(part => part.text != null)
-      .map(part => part.text)
-      .join('');
+    if (!content || !Array.isArray((content as any).parts)) {
+      return {
+        content: [],
+        finishReason: mapCloudCodeFinishReason(candidate.finishReason),
+        usage: {
+          inputTokens: actualResponse.usageMetadata?.promptTokenCount ?? undefined,
+          outputTokens: actualResponse.usageMetadata?.candidatesTokenCount ?? undefined,
+          totalTokens: actualResponse.usageMetadata?.totalTokenCount ?? undefined,
+        },
+        request: { body: args },
+        response: {
+          headers: responseHeaders,
+          body: rawResponse,
+        },
+        warnings,
+      };
+    }
 
-    const toolCalls = content.parts
-      .filter(part => part.functionCall != null)
-      .map(part => ({
-        toolCallType: 'function' as const,
-        toolCallId: crypto.randomUUID(),
-        toolName: part.functionCall!.name,
-        args: JSON.stringify(part.functionCall!.args),
-      }));
+    const generatedContent: Array<
+      { type: 'text'; text: string } |
+      { type: 'tool-call'; toolCallId: string; toolName: string; input: string }
+    > = [];
+
+    for (const part of (content as any).parts as Array<any>) {
+      if (part.text != null) {
+        generatedContent.push({ type: 'text', text: part.text });
+      }
+      if (part.functionCall != null) {
+        generatedContent.push({
+          type: 'tool-call',
+          toolCallId: crypto.randomUUID(),
+          toolName: part.functionCall.name,
+          input: JSON.stringify(part.functionCall.args ?? {}),
+        });
+      }
+    }
 
     return {
-      text: textParts || undefined,
-      toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+      content: generatedContent,
       finishReason: mapCloudCodeFinishReason(candidate.finishReason),
       usage: {
-        promptTokens: actualResponse.usageMetadata?.promptTokenCount ?? 0,
-        completionTokens: actualResponse.usageMetadata?.candidatesTokenCount ?? 0,
+        inputTokens: actualResponse.usageMetadata?.promptTokenCount ?? undefined,
+        outputTokens: actualResponse.usageMetadata?.candidatesTokenCount ?? undefined,
+        totalTokens: actualResponse.usageMetadata?.totalTokenCount ?? undefined,
       },
-      rawCall: { rawPrompt, rawSettings },
-      rawResponse: {
+      request: { body: args },
+      response: {
         headers: responseHeaders,
         body: rawResponse,
       },
-      request: { body: JSON.stringify(args) },
       warnings,
     };
   }
 
   async doStream(
-    options: Parameters<LanguageModelV1['doStream']>[0],
-  ): Promise<Awaited<ReturnType<LanguageModelV1['doStream']>>> {
+    options: LanguageModelV2CallOptions,
+  ): Promise<Awaited<ReturnType<LanguageModelV2['doStream']>>> {
     const { args, warnings } = await this.getArgs(options);
 
     let headers;
@@ -289,94 +253,80 @@ export class GoogleCloudCodeLanguageModel implements LanguageModelV1 {
       fetch: this.config.fetch,
     });
 
-    const { request: rawPrompt, ...rawSettings } = args;
+    // no-op
 
-    let finishReason: LanguageModelV1FinishReason = 'unknown';
-    let usage: { promptTokens: number; completionTokens: number } = {
-      promptTokens: Number.NaN,
-      completionTokens: Number.NaN,
+    let finishReason: LanguageModelV2FinishReason = 'unknown';
+    let usage: { inputTokens: number | undefined; outputTokens: number | undefined; totalTokens: number | undefined } = {
+      inputTokens: undefined,
+      outputTokens: undefined,
+      totalTokens: undefined,
     };
 
-    return {
-      stream: response.pipeThrough(
-        new TransformStream<
-          ParseResult<z.infer<typeof cloudCodeStreamContentChunkSchema>>,
-          LanguageModelV1StreamPart
-        >({
-          transform(chunk, controller) {
+    const stream = new ReadableStream<LanguageModelV2StreamPart>({
+      async start(controller) {
+        controller.enqueue({ type: 'stream-start', warnings });
+        const reader = response.getReader();
+        try {
+          while (true) {
+            const { value: chunk, done } = await reader.read();
+            if (done) break;
             if (!chunk.success) {
               controller.enqueue({ type: 'error', error: chunk.error });
-              return;
+              continue;
             }
 
             const value = chunk.value;
-            
-            // Extract the actual response from the Cloud Code wrapper
             const actualResponse = value.response;
-            if (!actualResponse) {
-              return;
-            }
+            if (!actualResponse) continue;
 
             if (actualResponse.usageMetadata) {
               usage = {
-                promptTokens: actualResponse.usageMetadata.promptTokenCount ?? 0,
-                completionTokens: actualResponse.usageMetadata.candidatesTokenCount ?? 0,
+                inputTokens: actualResponse.usageMetadata.promptTokenCount ?? undefined,
+                outputTokens: actualResponse.usageMetadata.candidatesTokenCount ?? undefined,
+                totalTokens: actualResponse.usageMetadata.totalTokenCount ?? undefined,
               };
             }
 
             const candidate = actualResponse.candidates?.[0];
-            if (!candidate) {
-              return;
-            }
+            if (!candidate) continue;
 
             if (candidate.finishReason) {
               finishReason = mapCloudCodeFinishReason(candidate.finishReason);
             }
 
             const content = candidate.content;
-            if (!content || !content.parts) {
-              return;
-            }
+            if (!content || !content.parts) continue;
 
-            for (const part of content.parts) {
+            for (const part of content.parts as Array<any>) {
               if (part.text != null) {
-                controller.enqueue({
-                  type: 'text-delta',
-                  textDelta: part.text,
-                });
+                const id = crypto.randomUUID();
+                controller.enqueue({ type: 'text-start', id });
+                controller.enqueue({ type: 'text-delta', id, delta: part.text });
+                controller.enqueue({ type: 'text-end', id });
               }
 
               if (part.functionCall != null) {
                 const toolCallId = crypto.randomUUID();
-                
-                controller.enqueue({
-                  type: 'tool-call-delta',
-                  toolCallType: 'function',
-                  toolCallId,
-                  toolName: part.functionCall.name,
-                  argsTextDelta: JSON.stringify(part.functionCall.args),
-                });
-
                 controller.enqueue({
                   type: 'tool-call',
-                  toolCallType: 'function',
                   toolCallId,
                   toolName: part.functionCall.name,
-                  args: JSON.stringify(part.functionCall.args),
+                  input: JSON.stringify(part.functionCall.args ?? {}),
                 });
               }
             }
-          },
+          }
+        } finally {
+          controller.enqueue({ type: 'finish', finishReason, usage });
+          controller.close();
+        }
+      },
+    });
 
-          flush(controller) {
-            controller.enqueue({ type: 'finish', finishReason, usage });
-          },
-        }),
-      ),
-      rawCall: { rawPrompt, rawSettings },
-      rawResponse: { headers: responseHeaders },
-      request: { body: JSON.stringify(args) },
-      warnings,
+    return {
+      stream,
+      request: { body: args },
+      response: { headers: responseHeaders },
     };
   }
 }
@@ -384,15 +334,19 @@ export class GoogleCloudCodeLanguageModel implements LanguageModelV1 {
 // Response schemas for Cloud Code API
 const cloudCodeContentSchema = z.object({
   role: z.string(),
-  parts: z.array(
-    z.object({
-      text: z.string().optional(),
-      functionCall: z.object({
-        name: z.string(),
-        args: z.record(z.any()).optional(),
-      }).optional(),
-    }),
-  ),
+  parts: z
+    .array(
+      z.object({
+        text: z.string().optional(),
+        functionCall: z
+          .object({
+            name: z.string(),
+            args: z.record(z.string(), z.any()).optional(),
+          })
+          .optional(),
+      }),
+    )
+    .optional(),
 });
 
 const cloudCodeCandidateSchema = z.object({

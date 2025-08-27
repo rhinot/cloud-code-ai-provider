@@ -1,7 +1,7 @@
 import {
-  LanguageModelV1,
+  LanguageModelV2,
   NoSuchModelError,
-  ProviderV1,
+  ProviderV2,
 } from '@ai-sdk/provider';
 import {
   FetchFunction,
@@ -16,16 +16,16 @@ import {
 } from './google-cloud-code-settings';
 import { GoogleCloudCodeAuth } from './google-cloud-code-auth';
 
-export interface GoogleCloudCodeProvider extends ProviderV1 {
+export interface GoogleCloudCodeProvider extends ProviderV2 {
   (
     modelId: GoogleCloudCodeModelId,
     settings?: GoogleCloudCodeSettings,
-  ): LanguageModelV1;
+  ): LanguageModelV2;
 
   languageModel(
     modelId: GoogleCloudCodeModelId,
     settings?: GoogleCloudCodeSettings,
-  ): LanguageModelV1;
+  ): LanguageModelV2;
 }
 
 export interface GoogleCloudCodeProviderSettings {
@@ -194,6 +194,13 @@ export function createGoogleCloudCode(
 
   provider.languageModel = createLanguageModel;
   provider.textEmbeddingModel = createTextEmbeddingModel;
+  provider.imageModel = () => {
+    throw new NoSuchModelError({
+      modelId: 'image-generation',
+      modelType: 'imageModel',
+      message: 'Image model not supported',
+    });
+  };
 
   return provider;
 }

@@ -1,12 +1,13 @@
 import {
-  LanguageModelV1Prompt,
+  LanguageModelV2Prompt,
+  LanguageModelV2ToolResultPart,
   UnsupportedFunctionalityError,
 } from '@ai-sdk/provider';
 import { convertUint8ArrayToBase64 } from '@ai-sdk/provider-utils';
 
 export function convertToCloudCodeMessages(
-  prompt: LanguageModelV1Prompt,
-): CloudCodeContent[] {
+  prompt: LanguageModelV2Prompt,
+): { contents: CloudCodeContent[]; systemInstruction?: CloudCodeSystemInstruction } {
   const messages: CloudCodeContent[] = [];
   
   // Cloud Code API expects messages in a specific format
@@ -14,7 +15,7 @@ export function convertToCloudCodeMessages(
   let systemInstruction: string | undefined;
   
   for (const message of prompt) {
-    const { role, content } = message;
+    const { role, content } = message as { role: 'system' | 'user' | 'assistant' | 'tool'; content: any };
 
     switch (role) {
       case 'system': {
@@ -28,27 +29,30 @@ export function convertToCloudCodeMessages(
       case 'user': {
         const parts: CloudCodePart[] = [];
         
-        for (const part of content) {
+        for (const part of content as Array<{ type: string; [k: string]: unknown }>) {
           switch (part.type) {
             case 'text': {
-              parts.push({ text: part.text });
-              break;
-            }
-            case 'image': {
-              parts.push({
-                inlineData: {
-                  mimeType: part.mimeType ?? 'image/jpeg',
-                  data: part.image instanceof URL
-                    ? undefined // URL images not supported in base format
-                    : convertUint8ArrayToBase64(part.image),
-                },
-              });
+              const p = part as unknown as { text: string };
+              parts.push({ text: p.text });
               break;
             }
             case 'file': {
-              throw new UnsupportedFunctionalityError({
-                functionality: 'File content parts in messages',
+              const file = part as unknown as { data: string | Uint8Array | URL; mediaType: string };
+              if (file.data instanceof URL) {
+                // Cloud Code base format doesn't support URL media directly here
+                throw new UnsupportedFunctionalityError({
+                  functionality: 'File URL parts in messages',
+                });
+              }
+              parts.push({
+                inlineData: {
+                  mimeType: file.mediaType ?? 'application/octet-stream',
+                  data: typeof file.data === 'string'
+                    ? file.data
+                    : convertUint8ArrayToBase64(file.data as Uint8Array),
+                },
               });
+              break;
             }
           }
         }
@@ -63,19 +67,21 @@ export function convertToCloudCodeMessages(
       case 'assistant': {
         const parts: CloudCodePart[] = [];
         
-        for (const part of content) {
+        for (const part of content as Array<{ type: string; [k: string]: unknown }>) {
           switch (part.type) {
             case 'text': {
-              if (part.text.length > 0) {
-                parts.push({ text: part.text });
+              const text = (part as unknown as { text: string }).text;
+              if (text.length > 0) {
+                parts.push({ text });
               }
               break;
             }
             case 'tool-call': {
+              const toolCall = part as unknown as { toolName: string; input: unknown };
               parts.push({
                 functionCall: {
-                  name: part.toolName,
-                  args: part.args,
+                  name: toolCall.toolName,
+                  args: toolCall.input,
                 },
               });
               break;
@@ -95,11 +101,42 @@ export function convertToCloudCodeMessages(
       case 'tool': {
         const parts: CloudCodePart[] = [];
         
-        for (const toolResponse of content) {
+        for (const toolResponse of content as Array<LanguageModelV2ToolResultPart>) {
+          // Map v2 tool-result output/result to Cloud Code response
+          let response: any;
+          if ('output' in toolResponse) {
+            const out = toolResponse.output;
+            switch (out.type) {
+              case 'text':
+                response = out.value;
+                break;
+              case 'json':
+                response = out.value;
+                break;
+              case 'error-text':
+                response = { error: out.value };
+                break;
+              case 'error-json':
+                response = { error: out.value };
+                break;
+              case 'content':
+                response = out.value.map((v: { type: 'text' | 'media'; text?: string; mediaType?: string; data?: string }) =>
+                  v.type === 'text'
+                    ? { text: v.text as string }
+                    : { inlineData: { mimeType: v.mediaType as string, data: v.data as string } },
+                );
+                break;
+              default:
+                response = out as any;
+            }
+          } else if ('result' in toolResponse) {
+            // Back-compat if present
+            response = (toolResponse as any).result;
+          }
           parts.push({
             functionResponse: {
               name: toolResponse.toolName,
-              response: toolResponse.result,
+              response,
             },
           });
         }
@@ -118,21 +155,15 @@ export function convertToCloudCodeMessages(
     }
   }
 
-  // If we have a system instruction, prepend it as the first user message
+  const result = { contents: messages } as { contents: CloudCodeContent[]; systemInstruction?: CloudCodeSystemInstruction };
   if (systemInstruction) {
-    messages.unshift({
+    result.systemInstruction = {
       role: 'user',
       parts: [{ text: systemInstruction }],
-    });
-    
-    // Add a model response acknowledging the system instruction
-    messages.splice(1, 0, {
-      role: 'model',
-      parts: [{ text: 'I understand and will follow these instructions.' }],
-    });
+    };
   }
 
-  return messages;
+  return result;
 }
 
 interface CloudCodeContent {
@@ -154,4 +185,9 @@ interface CloudCodePart {
     name: string;
     response: any;
   };
+}
+
+interface CloudCodeSystemInstruction {
+  role: 'user';
+  parts: Array<{ text: string }>;
 }
