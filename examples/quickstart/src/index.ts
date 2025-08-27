@@ -55,7 +55,7 @@ async function main() {
         tools: {
           getWeather: {
             description: 'Get weather information for a city',
-            parameters: z.object({
+            inputSchema: z.object({
               city: z.string().describe('The city name'),
               unit: z.enum(['celsius', 'fahrenheit']).optional().default('celsius'),
             }),
@@ -77,7 +77,6 @@ async function main() {
             },
           },
         },
-        maxSteps: 5,
       });
       console.log('Tool Result:', toolResult.text);
       console.log();
