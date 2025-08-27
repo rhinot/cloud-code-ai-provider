@@ -552,7 +552,6 @@ export class GoogleCloudCodeAuth {
     }
     
     const baseDir = this.customCredentialDir || DEFAULT_GEMINI_DIR;
-    console.log('baseDir', baseDir);
     return path.join(os.homedir(), baseDir, CREDENTIAL_FILENAME);
   }
 
