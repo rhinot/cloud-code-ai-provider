@@ -1,0 +1,4 @@
+## 2024-05-22 - [Hardcoded OAuth Client Secret]
+**Vulnerability:** A hardcoded Google OAuth `CLIENT_SECRET` was found in `packages/google-cloud-code/src/google-cloud-code-auth.ts`.
+**Learning:** Even in CLI/Desktop applications ("Installed Applications") where client secrets are often considered "public" by some OAuth providers (like Google), hardcoding them directly in the source code encourages poor security hygiene and makes rotation difficult. It also exposes the quota of the associated project to abuse by anyone who extracts the key.
+**Prevention:** Use environment variables for development. For distribution, if the secret must be embedded, ensure the OAuth client is configured as a "Public Client" (e.g., using PKCE) where possible, or treat the embedded secret as public knowledge and strictly limit the scopes and quotas associated with that Client ID. Ideally, use a backend proxy to hold the secret if feasible.
